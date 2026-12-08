@@ -5,6 +5,7 @@ import re
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from operator import itemgetter
+from functools import lru_cache
 from elasticsearch import Elasticsearch
 
 from django.conf import settings
@@ -22,6 +23,23 @@ from .forms import AddOnionForm
 from .models import HiddenWebsite, BannedWebsite
 from .validators import allowed_url, extract_domain_from_url
 
+import ahocorasick
+
+FILTER_TERMS_LOWER = frozenset(
+    term.lower()
+    for term in settings.FILTER_TERMS_AND_SHOW_HELP
+)
+
+if not FILTER_TERMS_LOWER or "" in FILTER_TERMS_LOWER:
+    raise RuntimeError("Invalid content filtering dictionary")
+
+FILTER_AUTOMATON = ahocorasick.Automaton()
+
+for term in FILTER_TERMS_LOWER:
+    FILTER_AUTOMATON.add_word(term, True)
+
+FILTER_AUTOMATON.make_automaton()
+
 # Initialize Elasticsearch client outside of the view class to reuse the connection
 es_client = Elasticsearch(
     hosts=[settings.ELASTICSEARCH_SERVER],
@@ -34,39 +52,41 @@ es_client = Elasticsearch(
 
 SECRET_SALT = settings.SALT
 
+@lru_cache(maxsize=2)
+def token_window(now_minute):
+    """Cache field names and tokens for the current and previous 59 minutes."""
+    fields = []
+    tokens = set()
+    for minute in range(now_minute, now_minute - 60, -1):
+        digest = hashlib.sha1(f"{SECRET_SALT}:{minute}".encode()).hexdigest()
+        fields.append(digest[6:12])
+        tokens.add(digest[:6])
+        if minute == now_minute:
+            current_token = digest[:6]
+    return tuple(fields), frozenset(tokens), current_token
+
 def generate_token(minute=None):
     """Return a 6-char rolling token that changes every minute."""
     if minute is None:
-        minute = int(time.time() // 60)
-    raw = f"{SECRET_SALT}:{minute}"
-    digest = hashlib.sha1(raw.encode()).hexdigest()
-    return digest[:6]
+        return token_window(int(time.time() // 60))[2]
+    return hashlib.sha1(f"{SECRET_SALT}:{minute}".encode()).hexdigest()[:6]
 
 def rotating_field_names():
-    """Return a 6-char rolling field names for 60 minutes."""
-    field_names_60 = []
-    now_minute = int(time.time() // 60)
-    for i in range(0, 60):  # current + previous 60 minutes
-        minute = now_minute - i
-        raw = f"{SECRET_SALT}:{minute}"
-        digest = hashlib.sha1(raw.encode()).hexdigest()[6:12]
-        field_names_60.append(digest)
-    return field_names_60
+    """Return rolling field names for 60 minutes."""
+    return token_window(int(time.time() // 60))[0]
 
 def valid_token(token):
     """Check if token matches any of the last 60 minutes."""
-    now_minute = int(time.time() // 60)
-    for i in range(0, 60):  # current + previous 60 minutes
-        if token == generate_token(now_minute - i):
-            return True
-    return False
+    return bool(token and len(token) == 6 and
+                token in token_window(int(time.time() // 60))[1])
 
 class TokenMixin:
     """Injects a rolling search_token into the context for templates with a search form."""
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        context["search_token"] = generate_token()
-        context["token_field"] = rotating_field_names()[0]
+        fields, _, token = token_window(int(time.time() // 60))
+        context["search_token"] = token
+        context["token_field"] = fields[0]
         return context
 
 def banned_domains_db(hits=None):
@@ -303,7 +323,7 @@ def onion_redirect(request):
         return HttpResponseBadRequest("Bad request: this is not an onion address.")
     main_domain = extract_domain_from_url(redirect_url)
     if not main_domain in settings.HELP_DOMAINS:
-        if main_domain in banned_domains_db():
+        if BannedWebsite.objects.filter(onion=main_domain).exists():
             return HttpResponseBadRequest("Bad request: banned.")
     return HttpResponseRedirect(redirect_url)
 
@@ -493,6 +513,7 @@ def help_page(query, category):
     color_index = (days_since_anchor // len(tests)) % len(color_sets)
     bg_primary, bg_secondary = color_sets[color_index]
 
+    fields, _, token = token_window(int(time.time() // 60))
     content = {
         "test_text": selected_version,
         "query": {"query": query},
@@ -501,33 +522,55 @@ def help_page(query, category):
         ),
         "bg_primary": bg_primary,
         "bg_secondary": bg_secondary,
-        "search_token": generate_token(),
-        "token_field": rotating_field_names()[0],
+        "search_token": token,
+        "token_field": fields[0],
     }
     template = loader.get_template('help.html')
     return HttpResponse(template.render(content))
 
-def filter_hits_by_time(hits, pastdays):
-    """Return only the hits that were crawled the past pastdays"""
-    time_threshold = datetime.fromtimestamp(
-        time.time()) - timedelta(days=pastdays)
-    ret = [hit for hit in hits if hit['updated_on'] >= time_threshold]
-    return ret
+def _normalise_query_words(value):
+    """Return lowercase alphanumeric words from a query or filter term."""
+    return re.findall(r'[^\W_]+', value.lower(), flags=re.UNICODE)
+
+def _build_category_index():
+    """Index complete word sequences once, grouped by length."""
+    index = {}
+    for category in settings.CATEGORY_PRIORITY:
+        if category == "AI_CSAM":
+            continue
+        by_width = {}
+        for term in settings.FILTER_TERMS_BY_CATEGORY[category]:
+            words = tuple(_normalise_query_words(term.replace('+', ' ')))
+            if words:
+                by_width.setdefault(len(words), set()).add(words)
+        index[category] = {
+            width: frozenset(terms) for width, terms in by_width.items()
+        }
+    return index
+
+CATEGORY_TERM_INDEX = _build_category_index()
+CATEGORY_TERM_WIDTHS = sorted({
+    width for index in CATEGORY_TERM_INDEX.values() for width in index
+})
 
 def filter_hits_by_terms(hits):
-    """Child abuse filtering"""
+    """Filter prohibited content using compiled patterns."""
     ret = []
+
     for hit in hits:
-        add = True
-        for f_term in settings.FILTER_TERMS_AND_SHOW_HELP:
-            if f_term.lower() in hit.get('title', '').lower():
-                add = False
-                break
-            if f_term.lower() in hit.get('meta', '').lower():
-                add = False
-                break
-        if add:
-            ret.append(hit)
+        title = hit.get('title', '')
+        meta = hit.get('meta', '')
+        if not isinstance(title, str) or not isinstance(meta, str):
+            continue
+
+        if next(FILTER_AUTOMATON.iter(title.lower()), None) is not None:
+            continue
+
+        if next(FILTER_AUTOMATON.iter(meta.lower()), None) is not None:
+            continue
+
+        ret.append(hit)
+
     return ret
 
 def remove_duplicate_urls(hits):
@@ -554,29 +597,16 @@ class TorResultsView(ElasticsearchBaseListView):
     template_name = "tor_results.html"
     RESULTS_PER_PAGE = 100
 
+    _normalise_query_words = staticmethod(_normalise_query_words)
+
     @staticmethod
-    def _normalise_query_words(value):
-        """Return lowercase alphanumeric words from a query or filter term."""
-        return re.findall(r'[^\W_]+', value.lower(), flags=re.UNICODE)
-
-    @classmethod
-    def _category_matches_query(cls, search_term, filtered_terms):
-        """Return True when any category term occurs as complete query words."""
-        query_words = cls._normalise_query_words(search_term.replace('+', ' '))
-        if not query_words:
-            return False
-
-        for filtered_term in filtered_terms:
-            term_words = cls._normalise_query_words(filtered_term.replace('+', ' '))
-            if not term_words:
-                continue
-
-            width = len(term_words)
-            for index in range(0, len(query_words) - width + 1):
-                if query_words[index:index + width] == term_words:
-                    return True
-
-        return False
+    def _category_matches_query(query_phrases, indexed_terms):
+        """Return True when a complete query word sequence matches a category."""
+        return any(
+            not phrases.isdisjoint(indexed_terms[width])
+            for width, phrases in query_phrases.items()
+            if width in indexed_terms
+        )
 
     def banned_search(self, search_term):
         """
@@ -586,20 +616,22 @@ class TorResultsView(ElasticsearchBaseListView):
         separate AI modifier word, classify it as AI_CSAM. Otherwise use the
         normal category priority.
         """
+        query_words = self._normalise_query_words(search_term.replace('+', ' '))
+        query_phrases = {
+            width: {
+                tuple(query_words[i:i + width])
+                for i in range(len(query_words) - width + 1)
+            }
+            for width in CATEGORY_TERM_WIDTHS if width <= len(query_words)
+        }
         matched_categories = {
             category
-            for category in settings.CATEGORY_PRIORITY
-            if category != "AI_CSAM"
-            and self._category_matches_query(
-                search_term, settings.FILTER_TERMS_BY_CATEGORY[category]
-            )
+            for category, indexed_terms in CATEGORY_TERM_INDEX.items()
+            if self._category_matches_query(query_phrases, indexed_terms)
         }
 
         if matched_categories:
-            query_words = set(
-                self._normalise_query_words(search_term.replace('+', ' '))
-            )
-            if query_words & {"ai", "generated", "syntetic", "synthetic"}:
+            if set(query_words) & {"ai", "generated", "syntetic", "synthetic"}:
                 return "AI_CSAM"
 
         for category in settings.CATEGORY_PRIORITY:
@@ -613,12 +645,13 @@ class TorResultsView(ElasticsearchBaseListView):
         This method is override to add parameters to the get_context_data call
         """
         start = time.time()
+        fields, valid_tokens, _ = token_window(int(time.time() // 60))
         token = ""
-        for field_name in rotating_field_names():
+        for field_name in fields:
             token = request.GET.get(field_name, "")
             if token:
                 break
-        if not valid_token(token):
+        if token not in valid_tokens:
             return redirect("home")
 
         search_term = request.GET.get('q', '')
@@ -632,7 +665,19 @@ class TorResultsView(ElasticsearchBaseListView):
         if category:
             return help_page(search_term, category)
         kwargs['q'] = search_term
-        kwargs['page'] = request.GET.get('page', 0)
+        kwargs['page'] = 0  # Only one result page is rendered.
+        try:
+            pastdays = int(request.GET.get('d'))
+        except (TypeError, ValueError):
+            pass
+        else:
+            try:
+                threshold = datetime.fromtimestamp(start) - timedelta(days=pastdays)
+                # Round up to Elasticsearch's millisecond precision.
+                threshold += timedelta(microseconds=(-threshold.microsecond) % 1000)
+                kwargs['updated_since'] = threshold.isoformat(timespec='milliseconds')
+            except OverflowError:
+                return HttpResponseBadRequest("Bad request: invalid date range")
 
         self.get_queryset(**kwargs)
 
@@ -644,9 +689,11 @@ class TorResultsView(ElasticsearchBaseListView):
         return self.render_to_response(context)
 
     def get_es_context(self, **kwargs):
-        return { "index": settings.ELASTICSEARCH_INDEX, "body":
+        context = { "index": settings.ELASTICSEARCH_INDEX, "body":
             {
-            "size": 5000,  # Specify the number of search hits to return
+            "size": 1000,  # Maximum number of distinct domain candidates
+            "collapse": {"field": "domain"},
+            "track_total_hits": False,
             "query": {
                 "bool": {
                     "must": [
@@ -668,6 +715,11 @@ class TorResultsView(ElasticsearchBaseListView):
             },
             "_source": ["title", "url", "meta", "updated_on", "domain"]
         }}
+        if 'updated_since' in kwargs:
+            context['body']['query']['bool']['filter'] = [
+                {"range": {"updated_on": {"gte": kwargs['updated_since']}}}
+            ]
+        return context
 
     def format_hits(self, hits):
         """
@@ -677,43 +729,22 @@ class TorResultsView(ElasticsearchBaseListView):
             suggest = hits['suggest']['simple-phrase'][0]['options'][0]['text']
         except (KeyError, IndexError, TypeError):
             suggest = None
-        total = hits['hits']['total']
-        new_hits = []
-        for hit in hits['hits']['hits']:
-            updated_on = hit['_source']['updated_on']
-            new_hit = hit['_source']
-            new_hit['updated_on'] = datetime.strptime(updated_on, '%Y-%m-%dT%H:%M:%S')
-            new_hits.append(new_hit)
-        self.object_list = SimpleNamespace(total=total, hits=new_hits, suggest=suggest)
+        new_hits = [hit['_source'] for hit in hits['hits']['hits']]
+        self.object_list = SimpleNamespace(total=len(new_hits), hits=new_hits, suggest=suggest)
 
     def filter_hits(self):
         """
-        1. Remove results which contain FILTERED TERMS.
-            - Extra measure because the text mining filtering has a delay to ban content.
-        2. Use time filter if it is available
-        3. Remove dupblicate URLs
+        Remove duplicate URLs and results containing FILTERED TERMS.
+        Date filtering is handled by Elasticsearch.
         """
-        url_params = self.request.GET
-        hits = self.object_list.hits
-        # Remove duplicate URLs
-        hits = remove_duplicate_urls(hits)
-        self.object_list.total = len(hits)
-        self.object_list.hits = hits
+        hits = remove_duplicate_urls(self.object_list.hits)
         # Simple extra check to remove child abuse
         hits = filter_hits_by_terms(hits)
         self.object_list.total = len(hits)
+        hits = hits[:self.RESULTS_PER_PAGE]
+        for hit in hits:
+            hit['updated_on'] = datetime.fromisoformat(hit['updated_on'])
         self.object_list.hits = hits
-        # Time filtering
-        try:
-            pastdays = int(url_params.get('d'))
-        except (TypeError, ValueError):
-            # Either pastdays not exists or not valid int (e.g 'all')
-            # Either case hits are not altered
-            pass
-        else:
-            hits = filter_hits_by_time(hits, pastdays)
-            self.object_list.hits = hits
-            self.object_list.total = len(hits)
 
     def get_context_data(self, **kwargs):
         """
@@ -723,18 +754,19 @@ class TorResultsView(ElasticsearchBaseListView):
         length = self.object_list.total
         #max_pages = int(math.ceil(float(length) / self.RESULTS_PER_PAGE))
         max_pages = 1
+        fields, _, token = token_window(int(time.time() // 60))
 
         return {
             'suggest': self.object_list.suggest,
             'page': page + 1,
-            'search_token': generate_token(),
-            'token_field': rotating_field_names()[0],
+            'search_token': token,
+            'token_field': fields[0],
             'max_pages': max_pages,
             'result_begin': self.RESULTS_PER_PAGE * page,
             'result_end': self.RESULTS_PER_PAGE * (page + 1),
-            'total_search_results': length,
+            'total_search_results': min(length, self.RESULTS_PER_PAGE),
             'query_string': kwargs['q'],
-            'search_results': self.object_list.hits,
+            'search_results': self.object_list.hits[:self.RESULTS_PER_PAGE],
             'search_time': kwargs['time'],
             'now': date.fromtimestamp(time.time())
         }
