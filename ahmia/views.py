@@ -244,6 +244,9 @@ class BannedDomainListView(OnionListView):
     template_name = "banned.html"
     content_type = 'text/plain'  # Serve as plain text
 
+    def get_queryset(self, **kwargs):
+        return []
+
     def get_context_data(self, **kwargs):
         """ Banned domains """
         context = super().get_context_data(**kwargs)
