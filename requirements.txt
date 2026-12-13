@@ -1,4 +1,4 @@
-Django==5.2.17
+Django==5.2.20
 elasticsearch==8.17.1
 python-decouple==3.8
 pyahocorasick==2.3.1
